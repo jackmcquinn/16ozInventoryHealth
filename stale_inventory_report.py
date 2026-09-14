@@ -3,14 +3,19 @@ from __future__ import annotations
 import argparse
 import csv
 from collections.abc import Iterable
+from io import BytesIO
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+import zipfile
+
+import pandas as pd
 
 
 SPREADSHEET_NS = {"ss": "urn:schemas-microsoft-com:office:spreadsheet"}
+OLE2_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
 CATEGORY_RULES = [
     {
@@ -71,15 +76,18 @@ def parse_int(value: str) -> int:
 
 
 def read_xml_spreadsheet(path: Path) -> list[list[str]]:
-    return read_xml_spreadsheet_text(path.read_text(encoding="utf-8-sig"))
+    return read_xml_spreadsheet_bytes(path.read_bytes())
 
 
 def read_xml_spreadsheet_bytes(content: bytes) -> list[list[str]]:
-    return read_xml_spreadsheet_text(content.decode("utf-8-sig"))
+    return rows_from_xml_root(ET.fromstring(content))
 
 
 def read_xml_spreadsheet_text(content: str) -> list[list[str]]:
-    root = ET.fromstring(content)
+    return rows_from_xml_root(ET.fromstring(content))
+
+
+def rows_from_xml_root(root: ET.Element) -> list[list[str]]:
     rows: list[list[str]] = []
 
     for row in root.findall(".//ss:Worksheet/ss:Table/ss:Row", SPREADSHEET_NS):
@@ -103,6 +111,62 @@ def read_xml_spreadsheet_text(content: str) -> list[list[str]]:
     return rows
 
 
+def excel_value_to_text(value: object) -> str:
+    if value is None or pd.isna(value):
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def read_excel_spreadsheet_bytes(content: bytes, engine: str, filename: str) -> list[list[str]]:
+    try:
+        frame = pd.read_excel(
+            BytesIO(content),
+            sheet_name=0,
+            header=None,
+            dtype=object,
+            keep_default_na=False,
+            engine=engine,
+        )
+    except Exception as exc:
+        format_name = "legacy .xls" if engine == "xlrd" else "modern .xlsx"
+        raise ValueError(f"Could not open {filename} as a {format_name} workbook: {exc}") from exc
+
+    return [
+        [excel_value_to_text(value) for value in row]
+        for row in frame.itertuples(index=False, name=None)
+    ]
+
+
+def read_spreadsheet_bytes(content: bytes, filename: str = "uploaded file") -> list[list[str]]:
+    """Read real Excel workbooks and NetSuite XML Spreadsheet exports."""
+    if not content:
+        raise ValueError(f"{filename} is empty.")
+
+    if content.startswith(OLE2_SIGNATURE):
+        return read_excel_spreadsheet_bytes(content, "xlrd", filename)
+
+    if zipfile.is_zipfile(BytesIO(content)):
+        return read_excel_spreadsheet_bytes(content, "openpyxl", filename)
+
+    try:
+        rows = read_xml_spreadsheet_bytes(content)
+    except (ET.ParseError, ValueError) as exc:
+        raise ValueError(
+            f"{filename} is not a supported Excel workbook. "
+            "Upload an .xls, .xlsx, or NetSuite XML Spreadsheet export."
+        ) from exc
+
+    if not rows:
+        raise ValueError(f"{filename} does not contain any spreadsheet rows.")
+    return rows
+
+
+def read_spreadsheet(path: Path) -> list[list[str]]:
+    return read_spreadsheet_bytes(path.read_bytes(), path.name)
+
+
 def column_index(headers: list[str], candidates: tuple[str, ...]) -> int:
     normalized = {normalize_name(header): index for index, header in enumerate(headers)}
     for candidate in candidates:
@@ -112,18 +176,47 @@ def column_index(headers: list[str], candidates: tuple[str, ...]) -> int:
     raise ValueError(f"Could not find any of these columns: {', '.join(candidates)}")
 
 
+def find_header_row(
+    rows: list[list[str]],
+    required_columns: tuple[tuple[str, ...], ...],
+) -> int:
+    if not rows:
+        raise ValueError("The spreadsheet does not contain any rows.")
+
+    normalized_candidates = [
+        {normalize_name(candidate) for candidate in candidates}
+        for candidates in required_columns
+    ]
+    for row_index, row in enumerate(rows[:50]):
+        headers = {normalize_name(value) for value in row if value.strip()}
+        if all(headers.intersection(candidates) for candidates in normalized_candidates):
+            return row_index
+
+    expected = [" / ".join(candidates) for candidates in required_columns]
+    raise ValueError(f"Could not find the required columns: {'; '.join(expected)}")
+
+
 def load_inventory(path: Path) -> dict[str, InventoryItem]:
-    return load_inventory_rows(read_xml_spreadsheet(path))
+    return load_inventory_rows(read_spreadsheet(path))
 
 
 def load_inventory_rows(rows: list[list[str]]) -> dict[str, InventoryItem]:
-    headers = rows[0]
-    name_idx = column_index(headers, ("Name", "Item Name", "SKU"))
-    available_idx = column_index(headers, ("Available", "Qty Available", "Quantity Available"))
-    value_idx = column_index(headers, ("Total Value", "Inventory Value", "Value"))
+    name_columns = ("Name", "Item Name", "Item", "SKU")
+    available_columns = (
+        "Available",
+        "Qty Available",
+        "Quantity Available",
+        "Available Quantity",
+    )
+    value_columns = ("Total Value", "Inventory Value", "Total Inventory Value", "Value")
+    header_row = find_header_row(rows, (name_columns, available_columns, value_columns))
+    headers = rows[header_row]
+    name_idx = column_index(headers, name_columns)
+    available_idx = column_index(headers, available_columns)
+    value_idx = column_index(headers, value_columns)
 
     inventory: dict[str, InventoryItem] = {}
-    for row in rows[1:]:
+    for row in rows[header_row + 1 :]:
         if len(row) <= max(name_idx, available_idx):
             continue
 
@@ -142,16 +235,26 @@ def load_inventory_rows(rows: list[list[str]]) -> dict[str, InventoryItem]:
 
 
 def load_sales(path: Path) -> dict[str, int]:
-    return load_sales_rows(read_xml_spreadsheet(path))
+    return load_sales_rows(read_spreadsheet(path))
 
 
 def load_sales_rows(rows: list[list[str]]) -> dict[str, int]:
-    headers = rows[0]
-    name_idx = column_index(headers, ("Item Name", "Name", "SKU"))
-    qty_idx = column_index(headers, ("Sum of Total Item Quantity", "Quantity", "Qty Sold", "Units Sold"))
+    name_columns = ("Item Name", "Name", "Item", "SKU")
+    quantity_columns = (
+        "Sum of Total Item Quantity",
+        "Sum of Quantity",
+        "Total Item Quantity",
+        "Quantity",
+        "Qty Sold",
+        "Units Sold",
+    )
+    header_row = find_header_row(rows, (name_columns, quantity_columns))
+    headers = rows[header_row]
+    name_idx = column_index(headers, name_columns)
+    qty_idx = column_index(headers, quantity_columns)
 
     sales: dict[str, int] = {}
-    for row in rows[1:]:
+    for row in rows[header_row + 1 :]:
         if len(row) <= max(name_idx, qty_idx):
             continue
 
@@ -344,8 +447,8 @@ def write_summary(path: Path, report: list[ReportRow], inventory: dict[str, Inve
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze inventory health from inventory and 90-day sales exports.")
-    parser.add_argument("--inventory", required=True, type=Path, help="Inventory XML Spreadsheet .xls export")
-    parser.add_argument("--sales", required=True, type=Path, help="90-day sales XML Spreadsheet .xls export")
+    parser.add_argument("--inventory", required=True, type=Path, help="Inventory .xls, .xlsx, or XML export")
+    parser.add_argument("--sales", required=True, type=Path, help="90-day sales .xls, .xlsx, or XML export")
     parser.add_argument("--out-csv", default=Path("inventory_health_report.csv"), type=Path)
     parser.add_argument("--out-summary", default=Path("inventory_health_summary.md"), type=Path)
     args = parser.parse_args()

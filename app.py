@@ -11,7 +11,7 @@ from stale_inventory_report import (
     build_report,
     load_inventory_rows,
     load_sales_rows,
-    read_xml_spreadsheet_bytes,
+    read_spreadsheet_bytes,
     report_to_csv_text,
     report_to_rows,
 )
@@ -36,8 +36,8 @@ def money(value: Decimal) -> str:
 
 
 def load_uploaded_files(inventory_file, sales_file):
-    inventory_rows = read_xml_spreadsheet_bytes(inventory_file.getvalue())
-    sales_rows = read_xml_spreadsheet_bytes(sales_file.getvalue())
+    inventory_rows = read_spreadsheet_bytes(inventory_file.getvalue(), inventory_file.name)
+    sales_rows = read_spreadsheet_bytes(sales_file.getvalue(), sales_file.name)
     inventory = load_inventory_rows(inventory_rows)
     sales = load_sales_rows(sales_rows)
     report = build_report(inventory, sales)
@@ -102,13 +102,14 @@ with st.sidebar:
     st.header("Upload Reports")
     inventory_file = st.file_uploader(
         "Available inventory export: Available 16oz Inventory",
-        type=["xls", "xml"],
+        type=["xls", "xlsx", "xlsm", "xml"],
     )
     sales_file = st.file_uploader(
         "Last 90 days sales export: brittany sales by component",
-        type=["xls", "xml"],
+        type=["xls", "xlsx", "xlsm", "xml"],
     )
     st.divider()
+    st.caption("Accepted file types: .xls, .xlsx, .xlsm, and NetSuite XML Spreadsheet exports.")
     st.caption("Expected inventory columns: Name, Available, Total Value.")
     st.caption("Expected sales columns: Item Name, Sum of Total Item Quantity.")
 
